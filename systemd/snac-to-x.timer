@@ -1,0 +1,10 @@
+[Unit]
+Description=Check snac for new public posts every five minutes
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+Unit=snac-to-x.service
+
+[Install]
+WantedBy=timers.target

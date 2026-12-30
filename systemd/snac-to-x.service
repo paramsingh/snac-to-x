@@ -1,0 +1,17 @@
+[Unit]
+Description=Mirror public snac posts to X
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=snac-x
+Group=snac-x
+UMask=0077
+StateDirectory=snac-to-x
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/snac-to-x/bridge.py --actor https://social.example.org/me --feed https://social.example.org/me.rss --state /var/lib/snac-to-x --username example --monthly-cap-cents 500 --daily-max 3 preview
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
