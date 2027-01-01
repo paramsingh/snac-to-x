@@ -3,8 +3,8 @@
 A small self-hosted bridge from a snac public RSS feed to your own X account. Python 3.10+, standard library only. No web server needed.
 
 - Only original public ActivityPub Notes from the configured actor. Skips replies, boosts, unlisted/followers-only notes, content warnings and mentions. No backfill.
-- Short text posts become native tweets; longer or media posts use an unedited excerpt and canonical link (does not re-upload photos or videos).
-- A local SQLite record prevents repeated posts; ambiguous write outcomes pause the bridge until resolved. A local daily and estimated monthly cap limits spending. Set a real spending cap in the X Developer Console as well (pricing can change).
+- Short text posts become native tweets; medium text posts become verbatim threads of up to three tweets; longer essays use only their canonical link. Media posts use an unedited excerpt and canonical link (no re-upload).
+- A local SQLite record prevents repeated posts; the entire thread is reserved against daily and monthly caps before posting. Confirmed tweet IDs are recorded as each reply succeeds. Partial or ambiguous outcomes pause the bridge until resolved. A local daily and estimated monthly cap limits spending. Set a real spending cap in the X Developer Console as well (pricing can change).
 - Read-only preview is the default deployment mode, and does not request anything from X.
 
 ## Run
@@ -30,7 +30,7 @@ Install the supplied systemd example after adjusting actor, feed, state and user
 
 ## Caveats
 
-RSS is finite; a lengthy outage or a burst exceeding the feed window could miss posts. A safe character-length approximation can excerpt earlier than X technically requires. No cross-platform edits/deletes or reply threading. The on-host budget is an estimate at $0.015 for plain text / $0.20 for URL-like posts, and is not a substitute for an X-side limit. A link in a short post is also URL-priced. No posting of private material, and old posts are deliberately excluded. X's [automation rules](https://help.x.com/en/rules-and-policies/x-automation) apply.
+RSS is finite; a lengthy outage or a burst exceeding the feed window could miss posts. A conservative character-length approximation can split text earlier than X technically requires. Thread parts count individually toward both caps; the bridge won't begin a thread that cannot fit today's remaining cap. If a thread is partial or ambiguous, inspect all confirmed IDs in status and the timeline; resolve manually, without automatic replay. No cross-platform edits/deletes or reply threading. The on-host budget is an estimate at $0.015 for plain text / $0.20 for URL-like posts, and is not a substitute for an X-side limit. A link in a short post is also URL-priced. No posting of private material, and old posts are deliberately excluded. X's [automation rules](https://help.x.com/en/rules-and-policies/x-automation) apply.
 
 ## Test
 

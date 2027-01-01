@@ -119,6 +119,28 @@ def weighted_length(text):
     return count + weight(text[cursor:])
 
 
+MAX_THREAD_PARTS = 3
+
+
+def split_thread(text):
+    """Split at whitespace, never through a URL or word; keep original internal formatting."""
+    parts = []
+    start = 0
+    end = 0
+    for word in re.finditer(r"\S+", text):
+        if weighted_length(word.group()) > 280:
+            return None
+        if weighted_length(text[start:word.end()]) > 280:
+            parts.append(text[start:end])
+            if len(parts) >= MAX_THREAD_PARTS:
+                return None
+            start = word.start()
+        end = word.end()
+    if end > start:
+        parts.append(text[start:end])
+    return tuple(parts) if len(parts) <= MAX_THREAD_PARTS else None
+
+
 def render(note):
     text = plain(note.get("content", ""))
     if MENTION.search(text) or any(t.get("type") == "Mention" for t in note.get("tag", [])):
@@ -128,10 +150,14 @@ def render(note):
         return None, "empty"
     if not attachments and weighted_length(text) <= 280:
         return text, "native"
-    # Never cut a URL in half or make up a summary. Link to original for media and essays.
+    # Medium text posts become complete native threads. Essays link directly.
     link = note["id"]
     if weighted_length(link) > 260:
         return None, "permalink too long"
+    if not attachments:
+        parts = split_thread(text)
+        return (parts, "thread") if parts else (link, "link")
+    # Media still links to the source; do not upload attachments.
     words = text.split()
     prefix = []
     for word in words:
@@ -299,6 +325,11 @@ def db_open(state):
     conn.execute("""CREATE TABLE IF NOT EXISTS attempts
         (note_id TEXT PRIMARY KEY, attempted_at REAL NOT NULL, cost_cents REAL NOT NULL,
          status TEXT NOT NULL, x_id TEXT)""")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(attempts)")}
+    if "post_count" not in columns:
+        conn.execute("ALTER TABLE attempts ADD COLUMN post_count INTEGER NOT NULL DEFAULT 1")
+    if "thread_ids" not in columns:
+        conn.execute("ALTER TABLE attempts ADD COLUMN thread_ids TEXT NOT NULL DEFAULT '[]'")
     conn.commit()
     return conn
 
@@ -325,10 +356,13 @@ def cost(text):
     return 20.0 if URL_LIKE.search(text) else 1.5
 
 
-def post(token, text):
+def post(token, text, reply_to=None):
+    body = {"text": text}
+    if reply_to is not None:
+        body["reply"] = {"in_reply_to_tweet_id": reply_to}
     obj = json_request(API + "/tweets", headers={
         "Authorization":"Bearer "+token, "Content-Type":"application/json"},
-        data=json.dumps({"text":text}, ensure_ascii=False).encode())
+        data=json.dumps(body, ensure_ascii=False).encode())
     return str(obj["data"]["id"])
 
 
@@ -348,29 +382,42 @@ def run_live(args, db):
     start_day = now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
     spent = db.execute("SELECT COALESCE(SUM(cost_cents),0) FROM attempts WHERE attempted_at>=?",
                        (start_month,)).fetchone()[0]
-    count = db.execute("SELECT COUNT(*) FROM attempts WHERE attempted_at>=?", (start_day,)).fetchone()[0]
+    count = db.execute("SELECT COALESCE(SUM(post_count),0) FROM attempts WHERE attempted_at>=?", (start_day,)).fetchone()[0]
     sent = 0
     for _, ident, text, _ in notes:
         if db.execute("SELECT 1 FROM attempts WHERE note_id=?", (ident,)).fetchone():
             continue
-        estimate = cost(text)
-        if spent + estimate > args.monthly_cap_cents or count >= args.daily_max:
+        parts = (text,) if isinstance(text, str) else text
+        if len(parts) > args.daily_max:
+            parts = (ident,)  # Custom daily cap too low for a complete thread.
+        estimate = sum(cost(part) for part in parts)
+        if spent + estimate > args.monthly_cap_cents or count + len(parts) > args.daily_max:
             LOG.warning("local posting cap reached; not posting further")
             break
         token = access_token(args)
-        # Commit pending BEFORE the network write; do not automatically retry uncertain outcomes.
-        db.execute("INSERT INTO attempts VALUES (?, ?, ?, 'pending', NULL)", (ident, time.time(), estimate))
+        # Reserve the entire thread before its first write. Any partial or uncertain
+        # outcome stays pending, with all confirmed IDs saved, and cannot auto-retry.
+        db.execute("""INSERT INTO attempts
+            (note_id, attempted_at, cost_cents, status, x_id, post_count)
+            VALUES (?, ?, ?, 'pending', NULL, ?)""",
+            (ident, time.time(), estimate, len(parts)))
         db.commit()
+        ids = []
         try:
-            xid = post(token, text)
+            for part in parts:
+                xid = post(token, part, reply_to=ids[-1]) if ids else post(token, part)
+                ids.append(xid)
+                db.execute("UPDATE attempts SET x_id=?,thread_ids=? WHERE note_id=?",
+                           (ids[0], json.dumps(ids), ident))
+                db.commit()
         except Exception:
-            LOG.error("Post outcome unresolved; posting paused until operator checks the account")
+            LOG.error("Post/thread outcome unresolved; posting paused until operator checks the account")
             raise
-        db.execute("UPDATE attempts SET status='posted',x_id=? WHERE note_id=?", (xid, ident))
+        db.execute("UPDATE attempts SET status='posted' WHERE note_id=?", (ident,))
         db.commit()
         spent += estimate
-        count += 1
-        sent += 1
+        count += len(parts)
+        sent += len(parts)
     LOG.info("Live check: %d posted, %d candidates, %d skipped", sent, len(notes), skipped)
 
 
@@ -416,7 +463,10 @@ def main():
                 notes, skipped = collect(args.actor, args.feed)
                 for _, ident, text, kind in notes:
                     if args.show_text:
-                        print(f"{kind}: {cost(text):g} cents | {ident}\n{text}\n")
+                        parts = (text,) if isinstance(text, str) else text
+                        print(f"{kind}: {sum(cost(part) for part in parts):g} cents | {ident}")
+                        for part in parts:
+                            print(part + "\n")
                 LOG.info("Dry run only: %d eligible previews, %d skipped; no X requests", len(notes), skipped)
             elif args.command == "authorize":
                 authorize(args)
@@ -427,7 +477,7 @@ def main():
             elif args.command == "status":
                 print("Armed:", setting(db, "cutoff") is not None)
                 print("Authorized:", (args.state / "tokens.json").is_file())
-                for row in db.execute("SELECT note_id, status, x_id FROM attempts ORDER BY attempted_at"):
+                for row in db.execute("SELECT note_id, status, x_id, post_count, thread_ids FROM attempts ORDER BY attempted_at"):
                     print(*row)
             elif args.command == "resolve":
                 resolve(args, db)
